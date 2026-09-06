@@ -76,26 +76,52 @@ static bool encode_device_info_firmware_version(pb_ostream_t *stream, const pb_f
         return false;
     }
 
-    /* Append build date/time to version string so users can identify
-     * exactly which firmware build is running. Format: "<ver> (YYYY-MM-DD HH:MM)" */
+    /* Append the build date and time so a flash can be identified against the
+     * build it came from. Format: "<ver> (YYYY-MM-DD HH:MM JST)".
+     *
+     * __DATE__ and __TIME__ are the build machine's local time, and the CI
+     * runner builds in UTC, so the stamp read nine hours behind the clock of
+     * everyone using this keyboard. Convert here rather than relying on the
+     * runner's TZ: the reusable workflow this config repo calls does not pass
+     * one through, and a stamp that is right only on one machine is worse than
+     * no stamp. The suffix says which zone it is so it cannot be misread. */
     static char ver_with_build[64];
-    /* Parse __DATE__ ("Mon DD YYYY") to ISO format */
+    /* __DATE__ is "Mon DD YYYY" (day space-padded), __TIME__ is "HH:MM:SS". */
     const char *d = __DATE__;
     const char *t = __TIME__;
     static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
-    int mon_idx = 0;
+    int mon = 1;
     for (int i = 0; i < 12; i++) {
-        if (d[0] == months[i*3] && d[1] == months[i*3+1] && d[2] == months[i*3+2]) {
-            mon_idx = i + 1;
+        if (d[0] == months[i * 3] && d[1] == months[i * 3 + 1] && d[2] == months[i * 3 + 2]) {
+            mon = i + 1;
             break;
         }
     }
-    snprintf(ver_with_build, sizeof(ver_with_build), "%s (%c%c%c%c-%02d-%c%c %c%c:%c%c)",
-             ver,
-             d[7], d[8], d[9], d[10],           /* year */
-             mon_idx,                            /* month */
-             d[4] == ' ' ? '0' : d[4], d[5],    /* day */
-             t[0], t[1], t[3], t[4]);           /* HH:MM */
+    int year = (d[7] - '0') * 1000 + (d[8] - '0') * 100 + (d[9] - '0') * 10 + (d[10] - '0');
+    int day = (d[4] == ' ' ? 0 : d[4] - '0') * 10 + (d[5] - '0');
+    int hour = (t[0] - '0') * 10 + (t[1] - '0');
+    int minute = (t[3] - '0') * 10 + (t[4] - '0');
+
+    /* UTC -> JST. Only the hour can carry, and at most by one day. */
+    hour += 9;
+    if (hour >= 24) {
+        hour -= 24;
+        static const int days_in_month[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        int last_day = days_in_month[mon - 1];
+        if (mon == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) {
+            last_day = 29;
+        }
+        if (++day > last_day) {
+            day = 1;
+            if (++mon > 12) {
+                mon = 1;
+                year++;
+            }
+        }
+    }
+
+    snprintf(ver_with_build, sizeof(ver_with_build), "%s (%04d-%02d-%02d %02d:%02d JST)", ver, year,
+             mon, day, hour, minute);
 
     return pb_encode_string(stream, ver_with_build, strlen(ver_with_build));
 }
