@@ -506,6 +506,15 @@ zmk_studio_Response add_combo(const zmk_studio_Request *req) {
     /* Snapshot and save */
     snapshot_combos_to_storage();
     if (ret >= 0 && ret < MAX_STORED_COMBOS) {
+        /* Names are indexed by combo position, and zmk_combo_add() does not
+         * have to append -- it hands back wherever the combo landed. Anything
+         * at or after that index has just moved one place along, so the names
+         * have to move with them. remove_combo already shifts down; this is the
+         * matching shift up, and without it every later name ended up on the
+         * combo in front of its own. */
+        for (int i = MAX_STORED_COMBOS - 1; i > ret; i--) {
+            memcpy(stored_combo_names[i], stored_combo_names[i - 1], COMBO_NAME_MAX);
+        }
         strncpy(stored_combo_names[ret], add_req->combo.name, COMBO_NAME_MAX - 1);
         stored_combo_names[ret][COMBO_NAME_MAX - 1] = '\0';
     }
