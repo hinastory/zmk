@@ -298,6 +298,18 @@ config ZMK_BLE_SAVE_ACTIVE_PROFILE_ON_CONNECT_DELAY_MS
     depends on ZMK_BLE_SAVE_ACTIVE_PROFILE_ON_CONNECT
     default 0
 
+config ZMK_BLE_AUTO_SELECT_CONNECTED_PROFILE
+    bool "Switch the active profile to a bonded host that connects while it is down"
+    default y
+    help
+      When the active profile's host is not connected and another bonded host
+      connects, make that host's profile the active one (and save it). This
+      rescues "connected but cannot type" after boot, but it also means a
+      momentary drop of the main host hands the keyboard to whichever other
+      host reconnects first -- and once that host is active and connected,
+      advertising stops, so the original host cannot get back in. Say n to
+      keep the selected profile until the user changes it with BT_SEL.
+
 config ZMK_BLE_STARTUP_PROFILE_PRIORITY
     bool "Prioritize the saved active BLE host profile during startup"
     help

@@ -853,8 +853,12 @@ static void connected(struct bt_conn *conn, uint8_t err) {
     // (re)connecting must not steal input focus — under multi-host the steal
     // fired on every background idle-drop/reconnect cycle, and the resulting
     // advertising/save churn drove the watchdog-reboot storms.
-    if (profile_index >= 0 && profile_index != active_profile &&
-        !zmk_ble_active_profile_is_connected()) {
+    //
+    // Optional: with it off, a drop of the active host leaves the selection
+    // where the user put it, and advertising keeps running for that host
+    // while any other bonded host sits connected in the background.
+    if (IS_ENABLED(CONFIG_ZMK_BLE_AUTO_SELECT_CONNECTED_PROFILE) && profile_index >= 0 &&
+        profile_index != active_profile && !zmk_ble_active_profile_is_connected()) {
         LOG_DBG("Switching active profile from %d to connected profile %d", active_profile,
                 profile_index);
         active_profile = profile_index;

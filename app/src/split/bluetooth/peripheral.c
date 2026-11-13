@@ -19,6 +19,7 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci_types.h>
+#include <zephyr/sys/reboot.h>
 
 #include "peripheral.h"
 #include "service.h"
@@ -84,6 +85,54 @@ static void advertising_cb(struct k_work *work) {
 
 K_WORK_DEFINE(advertising_work, advertising_cb);
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_ADV_WATCHDOG)
+// Advertising normally restarts from recycled(), i.e. only once the old
+// connection object is freed. If something keeps a reference to it, that never
+// fires and the half goes silent until power cycled -- the central can scan all
+// it likes. While disconnected, check periodically: -EALREADY means advertising
+// is running and all is well; 0 means it had stopped and we just restarted it;
+// any other error means it cannot start at all, which with BT_MAX_CONN=1 is
+// what a connection object that was never released looks like.
+static void adv_watchdog_cb(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(adv_watchdog_work, adv_watchdog_cb);
+static uint8_t adv_watchdog_failures;
+
+static void adv_watchdog_schedule(void) {
+    k_work_reschedule(&adv_watchdog_work,
+                      K_SECONDS(CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_ADV_WATCHDOG_INTERVAL_SEC));
+}
+
+static void adv_watchdog_cb(struct k_work *work) {
+    if (!enabled || is_connected) {
+        adv_watchdog_failures = 0;
+        return;
+    }
+
+    int err = start_advertising(low_duty_advertising);
+    if (err == -EALREADY) {
+        adv_watchdog_failures = 0;
+    } else if (err == 0) {
+        adv_watchdog_failures = 0;
+        LOG_WRN("Disconnected and not advertising; advertising restarted");
+    } else {
+        adv_watchdog_failures++;
+        LOG_ERR("Disconnected and advertising cannot start (%d), %d in a row", err,
+                adv_watchdog_failures);
+#if CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_ADV_WATCHDOG_REBOOT_AFTER > 0
+        if (adv_watchdog_failures >= CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_ADV_WATCHDOG_REBOOT_AFTER) {
+            LOG_ERR("Rebooting to get the split link back");
+            k_sleep(K_MSEC(100)); // let the log drain
+            sys_reboot(SYS_REBOOT_WARM);
+        }
+#endif
+    }
+
+    adv_watchdog_schedule();
+}
+#else
+static void adv_watchdog_schedule(void) {}
+#endif
+
 static void connected(struct bt_conn *conn, uint8_t err) {
     is_connected = (err == 0);
 
@@ -114,6 +163,8 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
 
     raise_zmk_split_peripheral_status_changed(
         (struct zmk_split_peripheral_status_changed){.connected = is_connected});
+
+    adv_watchdog_schedule();
 }
 
 static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_security_err err) {
@@ -175,6 +226,7 @@ static int split_peripheral_bt_set_enabled(bool en) {
     enabled = en;
     if (en) {
         k_work_submit(&advertising_work);
+        adv_watchdog_schedule();
         return 0;
     } else {
         struct bt_conn *conn = NULL;
