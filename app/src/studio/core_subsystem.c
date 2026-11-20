@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 #include <zephyr/kernel.h>
+#include <zephyr/init.h>
 #include <zephyr/drivers/hwinfo.h>
 #include <zephyr/logging/log.h>
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
@@ -65,6 +66,52 @@ static bool encode_device_info_serial_number(pb_ostream_t *stream, const pb_fiel
 
 #endif // IS_ENABLED(CONFIG_HWINFO)
 
+/* Why this boot happened, captured once at startup. The host cannot otherwise
+ * tell a link that dropped from a board that reset: both look like a
+ * disconnect followed by a reconnect. RESETREAS is sticky across resets, so it
+ * is cleared after reading to make each boot report only its own cause. */
+static uint32_t boot_reset_cause;
+static bool boot_reset_cause_valid;
+
+#if IS_ENABLED(CONFIG_HWINFO)
+static int capture_boot_reset_cause(void) {
+    if (hwinfo_get_reset_cause(&boot_reset_cause) == 0) {
+        boot_reset_cause_valid = true;
+        hwinfo_clear_reset_cause();
+    }
+    return 0;
+}
+
+SYS_INIT(capture_boot_reset_cause, APPLICATION, 0);
+#endif // IS_ENABLED(CONFIG_HWINFO)
+
+static const char *boot_reset_cause_str(void) {
+    if (!boot_reset_cause_valid) {
+        return "?";
+    }
+#if IS_ENABLED(CONFIG_HWINFO)
+    if (boot_reset_cause & RESET_WATCHDOG) {
+        return "wdt";
+    }
+    if (boot_reset_cause & RESET_CPU_LOCKUP) {
+        return "lockup";
+    }
+    if (boot_reset_cause & RESET_SOFTWARE) {
+        return "soft";
+    }
+    if (boot_reset_cause & RESET_PIN) {
+        return "pin";
+    }
+    if (boot_reset_cause & RESET_LOW_POWER_WAKE) {
+        return "wake";
+    }
+    if (boot_reset_cause == 0 || (boot_reset_cause & RESET_POR)) {
+        return "power";
+    }
+#endif
+    return "other";
+}
+
 static bool encode_device_info_firmware_version(pb_ostream_t *stream, const pb_field_t *field,
                                                 void *const *arg) {
     const char *ver = CONFIG_ZMK_STUDIO_FIRMWARE_VERSION;
@@ -85,7 +132,7 @@ static bool encode_device_info_firmware_version(pb_ostream_t *stream, const pb_f
      * runner's TZ: the reusable workflow this config repo calls does not pass
      * one through, and a stamp that is right only on one machine is worse than
      * no stamp. The suffix says which zone it is so it cannot be misread. */
-    static char ver_with_build[64];
+    static char ver_with_build[112];
     /* __DATE__ is "Mon DD YYYY" (day space-padded), __TIME__ is "HH:MM:SS". */
     const char *d = __DATE__;
     const char *t = __TIME__;
@@ -120,8 +167,13 @@ static bool encode_device_info_firmware_version(pb_ostream_t *stream, const pb_f
         }
     }
 
-    snprintf(ver_with_build, sizeof(ver_with_build), "%s (%04d-%02d-%02d %02d:%02d JST)", ver, year,
-             mon, day, hour, minute);
+    /* After the build stamp: why and how long ago this boot happened, e.g.
+     * "rst=wdt up=412s". Parsers only look at the leading version and the
+     * bracketed date, so anything appended here is ignored by older hosts. */
+    snprintf(ver_with_build, sizeof(ver_with_build),
+             "%s (%04d-%02d-%02d %02d:%02d JST) rst=%s/0x%x up=%us", ver, year, mon, day, hour,
+             minute, boot_reset_cause_str(), (unsigned int)boot_reset_cause,
+             (unsigned int)(k_uptime_get() / 1000));
 
     return pb_encode_string(stream, ver_with_build, strlen(ver_with_build));
 }

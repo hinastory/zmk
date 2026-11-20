@@ -103,10 +103,22 @@ static ssize_t write_rpc_req(struct bt_conn *conn, const struct bt_gatt_attr *at
         uint8_t *buffer;
         uint32_t claim_len = ring_buf_put_claim(rpc_buf, &buffer, len - copied);
 
-        if (claim_len > 0) {
-            memcpy(buffer, ((uint8_t *)buf) + copied, claim_len);
-            copied += claim_len;
+        if (claim_len == 0) {
+            // The RX buffer is full, which means the RPC thread has stopped
+            // consuming -- it is blocked sending a response. This runs on the
+            // Bluetooth RX thread, which outranks the RPC thread, so waiting
+            // here for room can never succeed: the loop used to spin forever,
+            // starving the system workqueue and with it the watchdog feed,
+            // and the board reset ten seconds later, dropping every link.
+            // Drop the rest instead. The request is lost (the decoder resyncs
+            // on the next start-of-frame) and the host sees a timeout.
+            ring_buf_put_finish(rpc_buf, 0);
+            LOG_WRN("RPC RX buffer full, dropped %d bytes", len - copied);
+            break;
         }
+
+        memcpy(buffer, ((uint8_t *)buf) + copied, claim_len);
+        copied += claim_len;
 
         ring_buf_put_finish(rpc_buf, claim_len);
     }
@@ -167,6 +179,16 @@ static struct bt_gatt_indicate_params rpc_indicate_params = {
     .func = indicate_cb,
 };
 
+// Bytes already taken out of the TX ring buffer that the stack has not accepted
+// yet. They stay in indicate_buffer and are offered again, instead of being
+// dropped on the floor as they used to be when bt_gatt_indicate() failed.
+static uint16_t indicate_pending_len;
+
+static void notify_tx_retry_cb(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(notify_tx_retry_work, notify_tx_retry_cb);
+
+#define NOTIFY_TX_RETRY_MS 20
+
 static void notif_rpc_tx_cb(struct k_work *work) {
     struct bt_conn *conn = gatt_resp_conn();
     struct ring_buf *tx_buf = zmk_rpc_get_tx_buf();
@@ -174,17 +196,25 @@ static void notif_rpc_tx_cb(struct k_work *work) {
     if (!conn) {
         LOG_WRN("No active connection for queued data, dropping");
         ring_buf_reset(tx_buf);
+        indicate_pending_len = 0;
         return;
     }
 
-    uint16_t notify_size = MIN(get_notify_size_for_conn(conn), sizeof(indicate_buffer));
+    if (indicate_pending_len == 0 && ring_buf_size_get(tx_buf) == 0) {
+        goto done;
+    }
 
-    if (ring_buf_size_get(tx_buf) > 0) {
-        int ret = k_sem_take(&indicate_sem, K_NO_WAIT);
-        if (ret < 0) {
-            return;
-        }
+    // An indication is still waiting for the host's confirmation; indicate_cb
+    // runs this again when it arrives. (This path used to return without
+    // dropping the reference taken above, so the connection object could never
+    // be freed after that host disconnected -- one slot of BT_MAX_CONN gone
+    // for good each time, until nothing could connect or advertise.)
+    if (k_sem_take(&indicate_sem, K_NO_WAIT) < 0) {
+        goto done;
+    }
 
+    if (indicate_pending_len == 0) {
+        uint16_t notify_size = MIN(get_notify_size_for_conn(conn), sizeof(indicate_buffer));
         uint16_t added = 0;
         while (added < notify_size && ring_buf_size_get(tx_buf) > 0) {
             uint8_t *buf;
@@ -195,20 +225,38 @@ static void notif_rpc_tx_cb(struct k_work *work) {
             added += len;
             ring_buf_get_finish(tx_buf, len);
         }
-
-        rpc_indicate_params.len = added;
-
-        int err = bt_gatt_indicate(conn, &rpc_indicate_params);
-        if (err < 0) {
-            LOG_WRN("Failed to notify the response %d", err);
-            k_sem_give(&indicate_sem);
-        }
+        indicate_pending_len = added;
     }
 
+    rpc_indicate_params.len = indicate_pending_len;
+
+    int err = bt_gatt_indicate(conn, &rpc_indicate_params);
+    if (err < 0) {
+        k_sem_give(&indicate_sem);
+        if (err == -ENOTCONN || err == -EINVAL) {
+            // Gone, or not subscribed: nobody will ever read this. Throw the
+            // queue away so a sender waiting for room is released.
+            LOG_WRN("Cannot indicate the response (%d), dropping queued data", err);
+            ring_buf_reset(tx_buf);
+            indicate_pending_len = 0;
+        } else {
+            // Typically -ENOMEM while HID reports are using the buffers. The
+            // chunk used to be lost here and nothing rescheduled the drain, so
+            // a sender waiting on a full buffer waited forever.
+            LOG_WRN("Failed to indicate the response (%d), retrying", err);
+            k_work_reschedule(&notify_tx_retry_work, K_MSEC(NOTIFY_TX_RETRY_MS));
+        }
+    } else {
+        indicate_pending_len = 0;
+    }
+
+done:
     bt_conn_unref(conn);
 }
 
 static K_WORK_DEFINE(notify_tx_work, notif_rpc_tx_cb);
+
+static void notify_tx_retry_cb(struct k_work *work) { k_work_submit(&notify_tx_work); }
 
 struct gatt_write_state {
     size_t pending_notify;

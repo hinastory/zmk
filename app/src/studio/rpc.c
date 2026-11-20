@@ -144,11 +144,14 @@ RING_BUF_DECLARE(rpc_tx_buf, CONFIG_ZMK_STUDIO_RPC_TX_BUF_SIZE);
 
 struct ring_buf *zmk_rpc_get_tx_buf(void) { return &rpc_tx_buf; }
 
+#define RPC_TX_STALL_TIMEOUT_MS 3000
+
 static bool rpc_tx_buffer_write(pb_ostream_t *stream, const uint8_t *buf, size_t count) {
     struct rpc_tx_ctx *ctx = (struct rpc_tx_ctx *)stream->state;
     size_t written = 0;
 
     bool escape_byte_already_written = false;
+    int64_t stalled_since = 0;
     do {
         uint32_t write_idx = 0;
 
@@ -156,9 +159,26 @@ static bool rpc_tx_buffer_write(pb_ostream_t *stream, const uint8_t *buf, size_t
         uint32_t claim_len = ring_buf_put_claim(&rpc_tx_buf, &write_buf, count - written);
 
         if (claim_len == 0) {
-            k_yield();
+            // Full: wait for the transport to drain it -- but not forever. This
+            // used to be an unbounded k_yield() loop holding rpc_transport_mutex,
+            // so a transport that stopped draining (host gone, indication never
+            // confirmed) left the RPC thread spinning for good: no further
+            // request was ever read, the RX buffer filled, and the board hung.
+            // Sleep rather than yield so lower-priority work and the idle
+            // thread get to run, and give the message up if nothing moves.
+            ring_buf_put_finish(&rpc_tx_buf, 0);
+            int64_t now = k_uptime_get();
+            if (stalled_since == 0) {
+                stalled_since = now;
+            } else if (now - stalled_since > RPC_TX_STALL_TIMEOUT_MS) {
+                LOG_WRN("RPC TX made no progress for %d ms, abandoning the message",
+                        RPC_TX_STALL_TIMEOUT_MS);
+                return false;
+            }
+            k_sleep(K_MSEC(1));
             continue;
         }
+        stalled_since = 0;
 
         int escapes_written = 0;
         for (int i = 0; i < claim_len && write_idx < claim_len; i++) {
@@ -230,6 +250,9 @@ static int send_response(const zmk_studio_Response *resp, enum zmk_transport tar
 #if !IS_ENABLED(CONFIG_NANOPB_NO_ERRMSG)
         LOG_ERR("Failed to encode the message %s", stream.errmsg);
 #endif // !IS_ENABLED(CONFIG_NANOPB_NO_ERRMSG)
+        // Whatever part of the frame was queued is useless without the rest;
+        // discard it so the next message starts on a clean buffer.
+        ring_buf_reset(&rpc_tx_buf);
         ret = -EINVAL;
         goto exit;
     }
