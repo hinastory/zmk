@@ -144,7 +144,16 @@ RING_BUF_DECLARE(rpc_tx_buf, CONFIG_ZMK_STUDIO_RPC_TX_BUF_SIZE);
 
 struct ring_buf *zmk_rpc_get_tx_buf(void) { return &rpc_tx_buf; }
 
-#define RPC_TX_STALL_TIMEOUT_MS 3000
+// How long the TX buffer may stay full before a response is given up.
+//
+// This must be longer than any silence a live link can sit through. It was
+// 3000 at first, and a BLE host link was measured going quiet for almost
+// exactly that long mid-response and then carrying on -- so a 2.6 kB keymap
+// reply was cut off at 521 bytes and the host timed out waiting for the rest.
+// A link that has really gone is noticed by the transport (bt_gatt_indicate
+// returns -ENOTCONN and the buffer is reset), not by this timer, so the
+// timer only has to stop an endless wait; hosts give up at 30 s.
+#define RPC_TX_STALL_TIMEOUT_MS 15000
 
 static bool rpc_tx_buffer_write(pb_ostream_t *stream, const uint8_t *buf, size_t count) {
     struct rpc_tx_ctx *ctx = (struct rpc_tx_ctx *)stream->state;
