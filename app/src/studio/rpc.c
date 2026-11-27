@@ -231,6 +231,44 @@ static pb_ostream_t pb_ostream_for_tx_buf(struct rpc_tx_ctx *ctx) {
     return stream;
 }
 
+// Put one framing byte (SOF/EOF) in the TX buffer, waiting for room.
+//
+// These were written with a bare ring_buf_put(), whose return value nobody
+// looked at -- and which stores nothing when the buffer is full. During a
+// reply larger than the buffer it is full nearly all the time: the payload
+// writer above refills it the moment the transport frees a chunk. So the EOF
+// that ends a large reply, and the SOF of whatever is sent next, could both
+// vanish, and the host received the two messages as one frame. Protobuf
+// decodes that as a merge in which the later message wins: seen on hardware
+// as a 2626-byte get_keymap reply with the following 20-byte
+// get_runtime_state reply glued to its end, which the host took for the
+// latter and then timed out waiting for the keymap.
+static bool rpc_tx_put_framing_byte(uint8_t framing_byte) {
+    int64_t stalled_since = 0;
+
+    while (ring_buf_put(&rpc_tx_buf, &framing_byte, 1) != 1) {
+        // The GATT transport drains this buffer from the system workqueue. A
+        // notification sent from that same thread must not wait here: nothing
+        // would drain while it did, and the watchdog feeds from there too.
+        if (k_current_get() == &k_sys_work_q.thread) {
+            LOG_WRN("TX buffer full on the system workqueue, framing byte 0x%02x not sent",
+                    framing_byte);
+            return false;
+        }
+        int64_t now = k_uptime_get();
+        if (stalled_since == 0) {
+            stalled_since = now;
+        } else if (now - stalled_since > RPC_TX_STALL_TIMEOUT_MS) {
+            LOG_WRN("RPC TX made no progress for %d ms, framing byte 0x%02x not sent",
+                    RPC_TX_STALL_TIMEOUT_MS, framing_byte);
+            return false;
+        }
+        k_sleep(K_MSEC(1));
+    }
+
+    return true;
+}
+
 static int send_response(const zmk_studio_Response *resp, enum zmk_transport target) {
     int ret = 0;
     k_mutex_lock(&rpc_transport_mutex, K_FOREVER);
@@ -247,8 +285,12 @@ static int send_response(const zmk_studio_Response *resp, enum zmk_transport tar
 
     pb_ostream_t stream = pb_ostream_for_tx_buf(&ctx);
 
-    uint8_t framing_byte = FRAMING_SOF;
-    ring_buf_put(&rpc_tx_buf, &framing_byte, 1);
+    if (!rpc_tx_put_framing_byte(FRAMING_SOF)) {
+        // Nothing of this message is queued yet, and what is already there
+        // belongs to earlier messages: leave the buffer alone.
+        ret = -EAGAIN;
+        goto exit;
+    }
 
     tx->tx_notify(&rpc_tx_buf, 1, false, ctx.user_data);
 
@@ -266,8 +308,12 @@ static int send_response(const zmk_studio_Response *resp, enum zmk_transport tar
         goto exit;
     }
 
-    framing_byte = FRAMING_EOF;
-    ring_buf_put(&rpc_tx_buf, &framing_byte, 1);
+    if (!rpc_tx_put_framing_byte(FRAMING_EOF)) {
+        // A frame with no end would swallow the next one. Drop what is queued.
+        ring_buf_reset(&rpc_tx_buf);
+        ret = -EAGAIN;
+        goto exit;
+    }
 
     tx->tx_notify(&rpc_tx_buf, 1, true, ctx.user_data);
 
