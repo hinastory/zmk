@@ -47,6 +47,19 @@ static bool encode_device_info_name(pb_ostream_t *stream, const pb_field_t *fiel
     return pb_encode_string(stream, CONFIG_ZMK_KEYBOARD_NAME, strlen(CONFIG_ZMK_KEYBOARD_NAME));
 }
 
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+static bool encode_device_info_bluetooth_name(pb_ostream_t *stream, const pb_field_t *field,
+                                              void *const *arg) {
+    const char *name = bt_get_name();
+
+    if (!pb_encode_tag_for_field(stream, field)) {
+        return false;
+    }
+
+    return pb_encode_string(stream, (const uint8_t *)name, strlen(name));
+}
+#endif // IS_ENABLED(CONFIG_ZMK_BLE)
+
 #if IS_ENABLED(CONFIG_HWINFO)
 static bool encode_device_info_serial_number(pb_ostream_t *stream, const pb_field_t *field,
                                              void *const *arg) {
@@ -187,6 +200,9 @@ zmk_studio_Response get_device_info(const zmk_studio_Request *req) {
     resp.serial_number.funcs.encode = encode_device_info_serial_number;
 #endif // IS_ENABLED(CONFIG_HWINFO)
     resp.firmware_version.funcs.encode = encode_device_info_firmware_version;
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+    resp.bluetooth_name.funcs.encode = encode_device_info_bluetooth_name;
+#endif // IS_ENABLED(CONFIG_ZMK_BLE)
 
     return CORE_RESPONSE(get_device_info, resp);
 }
@@ -332,6 +348,27 @@ zmk_studio_Response set_ble_profile_name(const zmk_studio_Request *req) {
     }
     int err = zmk_ble_set_profile_name((uint8_t)r->profile_index, r->name);
     return CORE_RESPONSE(set_ble_profile_name, (err == 0));
+}
+
+// Rename the keyboard as hosts see it over Bluetooth. Two units on one build
+// are otherwise both "conductor" in every host's device list. bt_set_name()
+// keeps the name in settings, so it survives a reboot and a reflash; an empty
+// name puts the build's default back.
+zmk_studio_Response set_device_name(const zmk_studio_Request *req) {
+    LOG_DBG("");
+    const zmk_core_SetDeviceNameRequest *r = &req->subsystem.core.request_type.set_device_name;
+
+    char name[CONFIG_BT_DEVICE_NAME_MAX + 1];
+    const char *wanted = r->name[0] != '\0' ? r->name : CONFIG_BT_DEVICE_NAME;
+    if (strlen(wanted) > CONFIG_BT_DEVICE_NAME_MAX) {
+        return CORE_RESPONSE(set_device_name, false);
+    }
+    strcpy(name, wanted);
+
+    // Runs here, on the Studio RPC thread: it restarts advertising, which
+    // blocks on the controller (see the thread contract on update_advertising).
+    int err = zmk_ble_set_device_name(name);
+    return CORE_RESPONSE(set_device_name, (err == 0));
 }
 #endif /* IS_ENABLED(CONFIG_ZMK_BLE) */
 
@@ -544,6 +581,7 @@ ZMK_RPC_SUBSYSTEM_HANDLER(core, get_os_config, ZMK_STUDIO_RPC_HANDLER_UNSECURED)
 ZMK_RPC_SUBSYSTEM_HANDLER(core, set_os_config, ZMK_STUDIO_RPC_HANDLER_SECURED);
 #if IS_ENABLED(CONFIG_ZMK_BLE)
 ZMK_RPC_SUBSYSTEM_HANDLER(core, set_ble_profile_name, ZMK_STUDIO_RPC_HANDLER_SECURED);
+ZMK_RPC_SUBSYSTEM_HANDLER(core, set_device_name, ZMK_STUDIO_RPC_HANDLER_SECURED);
 #endif
 ZMK_RPC_SUBSYSTEM_HANDLER(core, get_runtime_state, ZMK_STUDIO_RPC_HANDLER_UNSECURED);
 ZMK_RPC_SUBSYSTEM_HANDLER(core, subscribe_input, ZMK_STUDIO_RPC_HANDLER_UNSECURED);

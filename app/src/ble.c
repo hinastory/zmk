@@ -118,6 +118,16 @@ static struct bt_data zmk_ble_sd[] = {
     BT_DATA(BT_DATA_NAME_COMPLETE, DEVICE_NAME, DEVICE_NAME_LEN),
 };
 
+/* The name can be changed at run time (zmk_ble_set_device_name), so the scan
+ * response must carry the current one, not the one compiled in. Open
+ * advertising needs nothing of the sort: BT_LE_ADV_OPT_USE_NAME reads the
+ * current name by itself. */
+static void refresh_scan_response_name(void) {
+    const char *name = bt_get_name();
+    zmk_ble_sd[0].data = (const uint8_t *)name;
+    zmk_ble_sd[0].data_len = strlen(name);
+}
+
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE) && IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
 
 static bt_addr_le_t peripheral_addrs[ZMK_SPLIT_BLE_PERIPHERAL_COUNT];
@@ -228,6 +238,7 @@ static void start_startup_profile_priority(void) {}
         bt_conn_unref(conn);                                                                       \
         return 0;                                                                                  \
     }                                                                                              \
+    refresh_scan_response_name();                                                                  \
     err = bt_le_adv_start(BT_LE_ADV_CONN_DIR_LOW_DUTY(addr), zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad),   \
                           zmk_ble_sd, ARRAY_SIZE(zmk_ble_sd));                                    \
     if (err) {                                                                                     \
