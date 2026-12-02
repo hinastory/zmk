@@ -24,6 +24,40 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 static uint8_t last_state_of_charge = 0;
 
+// zmk_battery_calibrate_full() runs on the system work queue, the periodic
+// update on the low-priority one; both sample the same ADC.
+static K_MUTEX_DEFINE(battery_lock);
+
+#if IS_ENABLED(CONFIG_ZMK_BATTERY_FULL_CHARGE_CALIBRATION)
+#include <zephyr/settings/settings.h>
+#include <stdlib.h>
+
+// Added to every voltage reading before it is turned into a percentage.
+static int16_t calibration_mv = 0;
+
+static int battery_cal_set(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg) {
+    const char *next;
+    if (settings_name_steq(name, "mv", &next) && !next) {
+        int16_t v;
+        if (len != sizeof(v)) {
+            return -EINVAL;
+        }
+        int rc = read_cb(cb_arg, &v, sizeof(v));
+        if (rc < 0) {
+            return rc;
+        }
+        if (abs(v) <= CONFIG_ZMK_BATTERY_CALIBRATION_MAX_MV) {
+            calibration_mv = v;
+            LOG_INF("Battery calibration loaded: %+d mV", v);
+        }
+        return 0;
+    }
+    return -ENOENT;
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE(battery_cal, "bat/cal", NULL, battery_cal_set, NULL, NULL);
+#endif
+
 uint8_t zmk_battery_state_of_charge(void) { return last_state_of_charge; }
 
 #if DT_HAS_CHOSEN(zmk_battery)
@@ -34,7 +68,8 @@ static const struct device *const battery = DEVICE_DT_GET(DT_CHOSEN(zmk_battery)
 static const struct device *battery;
 #endif
 
-#if IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_FETCH_MODE_LITHIUM_VOLTAGE)
+#if IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_FETCH_MODE_LITHIUM_VOLTAGE) ||                        \
+    IS_ENABLED(CONFIG_ZMK_BATTERY_FULL_CHARGE_CALIBRATION)
 static uint8_t lithium_ion_mv_to_pct(int16_t bat_mv) {
     // Simple linear approximation of a battery based off adafruit's discharge graph:
     // https://learn.adafruit.com/li-ion-and-lipoly-batteries/voltages
@@ -48,9 +83,9 @@ static uint8_t lithium_ion_mv_to_pct(int16_t bat_mv) {
     return bat_mv * 2 / 15 - 459;
 }
 
-#endif // IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_FETCH_MODE_LITHIUM_VOLTAGE)
+#endif
 
-static int zmk_battery_update(const struct device *battery) {
+static int zmk_battery_update_locked(const struct device *battery) {
     struct sensor_value state_of_charge;
     int rc;
 
@@ -68,6 +103,17 @@ static int zmk_battery_update(const struct device *battery) {
         LOG_DBG("Failed to get battery state of charge: %d", rc);
         return rc;
     }
+
+#if IS_ENABLED(CONFIG_ZMK_BATTERY_FULL_CHARGE_CALIBRATION)
+    {
+        struct sensor_value voltage;
+        if (sensor_channel_get(battery, SENSOR_CHAN_GAUGE_VOLTAGE, &voltage) == 0) {
+            const int mv = voltage.val1 * 1000 + voltage.val2 / 1000;
+            state_of_charge.val1 = lithium_ion_mv_to_pct(mv + calibration_mv);
+            LOG_DBG("Battery %d mV %+d mV -> %d%%", mv, calibration_mv, state_of_charge.val1);
+        }
+    }
+#endif
 #elif IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_FETCH_MODE_LITHIUM_VOLTAGE)
     rc = sensor_sample_fetch_chan(battery, SENSOR_CHAN_VOLTAGE);
     if (rc != 0) {
@@ -118,6 +164,53 @@ static int zmk_battery_update(const struct device *battery) {
 
     return rc;
 }
+
+static int zmk_battery_update(const struct device *battery) {
+    k_mutex_lock(&battery_lock, K_FOREVER);
+    const int rc = zmk_battery_update_locked(battery);
+    k_mutex_unlock(&battery_lock);
+    return rc;
+}
+
+#if IS_ENABLED(CONFIG_ZMK_BATTERY_FULL_CHARGE_CALIBRATION)
+int zmk_battery_calibrate_full(void) {
+    if (!device_is_ready(battery)) {
+        return -ENODEV;
+    }
+    k_mutex_lock(&battery_lock, K_FOREVER);
+    int rc = sensor_sample_fetch_chan(battery, SENSOR_CHAN_GAUGE_VOLTAGE);
+    struct sensor_value voltage;
+    if (rc == 0) {
+        rc = sensor_channel_get(battery, SENSOR_CHAN_GAUGE_VOLTAGE, &voltage);
+    }
+    k_mutex_unlock(&battery_lock);
+    if (rc != 0) {
+        LOG_WRN("Battery calibration: could not read voltage (%d)", rc);
+        return rc;
+    }
+    const int mv = voltage.val1 * 1000 + voltage.val2 / 1000;
+    const int correction = CONFIG_ZMK_BATTERY_FULL_CHARGE_MV - mv;
+    if (abs(correction) > CONFIG_ZMK_BATTERY_CALIBRATION_MAX_MV) {
+        // Far off: more likely the charger stopped for another reason (or the
+        // cable came out) than a reading that wrong. Keep what we have.
+        LOG_WRN("Battery calibration: read %d mV at end of charge, %+d mV is too far; ignored",
+                mv, correction);
+        return -ERANGE;
+    }
+    LOG_INF("Battery calibration: read %d mV at end of charge, correction %+d mV (was %+d)", mv,
+            correction, calibration_mv);
+    // Skip the flash write when nothing meaningful changed.
+    if (abs(correction - calibration_mv) >= 5) {
+        calibration_mv = correction;
+        const int16_t v = correction;
+        rc = settings_save_one("bat/cal/mv", &v, sizeof(v));
+        if (rc != 0) {
+            LOG_WRN("Battery calibration: save failed (%d)", rc);
+        }
+    }
+    return zmk_battery_update(battery);
+}
+#endif
 
 static void zmk_battery_work(struct k_work *work) {
     int rc = zmk_battery_update(battery);

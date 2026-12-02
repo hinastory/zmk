@@ -495,6 +495,28 @@ config ZMK_BATTERY_REPORTING_FETCH_MODE_LITHIUM_VOLTAGE
 
 endchoice
 
+config ZMK_BATTERY_FULL_CHARGE_CALIBRATION
+    bool "Calibrate the battery voltage reading at the end of each charge"
+    depends on ZMK_BATTERY_REPORTING_FETCH_MODE_STATE_OF_CHARGE && SETTINGS
+    help
+      The voltage divider and ADC read a few percent off from board to board,
+      so one half can top out at 84% on a full battery. When the charger
+      reports the end of a charge (see zmk_battery_calibrate_full) the cell is
+      held at the charger's regulation voltage; the difference between that
+      and the reading is stored and added to every later reading.
+
+if ZMK_BATTERY_FULL_CHARGE_CALIBRATION
+
+config ZMK_BATTERY_FULL_CHARGE_MV
+    int "Charger regulation voltage in mV"
+    default 4200
+
+config ZMK_BATTERY_CALIBRATION_MAX_MV
+    int "Largest correction accepted, in mV"
+    default 150
+
+endif
+
 endif # ZMK_BATTERY_REPORTING
 
 config ZMK_IDLE_TIMEOUT
