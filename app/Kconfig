@@ -515,6 +515,15 @@ config ZMK_BATTERY_CALIBRATION_MAX_MV
     int "Largest correction accepted, in mV"
     default 150
 
+config ZMK_BATTERY_LIION_CURVE
+    bool "Map voltage to percent with a Li-ion resting-voltage curve"
+    help
+      The stock mapping is a straight line from 3.45 V (0%) to 4.2 V (100%).
+      4.2 V only exists while the charger holds it, so a rested full cell
+      reads about 93%, and the flat middle of a Li-ion discharge makes the
+      line read 20% when the cell is nearly empty. This uses a resting-voltage
+      table instead: 4.14 V and above is 100%, 3.61 V is 5%.
+
 endif
 
 endif # ZMK_BATTERY_REPORTING

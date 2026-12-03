@@ -70,7 +70,7 @@ static const struct device *battery;
 
 #if IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_FETCH_MODE_LITHIUM_VOLTAGE) ||                        \
     IS_ENABLED(CONFIG_ZMK_BATTERY_FULL_CHARGE_CALIBRATION)
-static uint8_t lithium_ion_mv_to_pct(int16_t bat_mv) {
+static uint8_t __maybe_unused lithium_ion_mv_to_pct(int16_t bat_mv) {
     // Simple linear approximation of a battery based off adafruit's discharge graph:
     // https://learn.adafruit.com/li-ion-and-lipoly-batteries/voltages
 
@@ -83,6 +83,34 @@ static uint8_t lithium_ion_mv_to_pct(int16_t bat_mv) {
     return bat_mv * 2 / 15 - 459;
 }
 
+#endif
+
+#if IS_ENABLED(CONFIG_ZMK_BATTERY_LIION_CURVE)
+// Resting voltage of a single Li-ion/LiPo cell against remaining charge,
+// after the usual published curves, with the top end moved so a cell that
+// has rested after a full charge (about 4.14 V) reads 100%.
+static const struct {
+    int16_t mv;
+    uint8_t pct;
+} liion_curve[] = {
+    {4140, 100}, {4100, 92}, {4060, 85}, {4020, 80}, {3980, 75}, {3950, 70}, {3910, 65},
+    {3870, 60},  {3850, 55}, {3840, 50}, {3820, 45}, {3800, 40}, {3790, 35}, {3770, 30},
+    {3750, 25},  {3730, 20}, {3710, 15}, {3690, 10}, {3610, 5},  {3400, 0},
+};
+
+static uint8_t liion_curve_mv_to_pct(int mv) {
+    if (mv >= liion_curve[0].mv) {
+        return 100;
+    }
+    for (size_t i = 1; i < ARRAY_SIZE(liion_curve); i++) {
+        if (mv >= liion_curve[i].mv) {
+            const int hi_mv = liion_curve[i - 1].mv, lo_mv = liion_curve[i].mv;
+            const int hi_pct = liion_curve[i - 1].pct, lo_pct = liion_curve[i].pct;
+            return lo_pct + (mv - lo_mv) * (hi_pct - lo_pct) / (hi_mv - lo_mv);
+        }
+    }
+    return 0;
+}
 #endif
 
 static int zmk_battery_update_locked(const struct device *battery) {
@@ -109,7 +137,11 @@ static int zmk_battery_update_locked(const struct device *battery) {
         struct sensor_value voltage;
         if (sensor_channel_get(battery, SENSOR_CHAN_GAUGE_VOLTAGE, &voltage) == 0) {
             const int mv = voltage.val1 * 1000 + voltage.val2 / 1000;
+#if IS_ENABLED(CONFIG_ZMK_BATTERY_LIION_CURVE)
+            state_of_charge.val1 = liion_curve_mv_to_pct(mv + calibration_mv);
+#else
             state_of_charge.val1 = lithium_ion_mv_to_pct(mv + calibration_mv);
+#endif
             LOG_DBG("Battery %d mV %+d mV -> %d%%", mv, calibration_mv, state_of_charge.val1);
         }
     }
