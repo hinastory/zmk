@@ -142,7 +142,11 @@ static int zmk_battery_update_locked(const struct device *battery) {
 #else
             state_of_charge.val1 = lithium_ion_mv_to_pct(mv + calibration_mv);
 #endif
-            LOG_DBG("Battery %d mV %+d mV -> %d%%", mv, calibration_mv, state_of_charge.val1);
+            // DEBUG BRANCH ONLY: every sample at INF, with the activity state,
+            // to compare readings under load (active) with resting (idle).
+            LOG_INF("BATDBG raw %d mV cal %+d mV -> %d mV %d%% state %s", mv, calibration_mv,
+                    mv + calibration_mv, state_of_charge.val1,
+                    zmk_activity_get_state() == ZMK_ACTIVITY_ACTIVE ? "active" : "idle");
         }
     }
 #endif
@@ -294,6 +298,8 @@ static int battery_event_listener(const zmk_event_t *eh) {
             zmk_battery_start_reporting();
             return 0;
         case ZMK_ACTIVITY_IDLE:
+            // DEBUG BRANCH ONLY: keep sampling while idle, to see the resting voltage.
+            return 0;
         case ZMK_ACTIVITY_SLEEP:
             k_timer_stop(&battery_timer);
             return 0;
